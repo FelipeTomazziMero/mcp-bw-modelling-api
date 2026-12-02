@@ -7,6 +7,7 @@ CompositeProviders, Queries, etc.) as MCP tools via FastMCP.
 
 import calendar
 import copy
+import fnmatch
 import json
 import os
 import re
@@ -96,22 +97,54 @@ def _bw_request(
     params: dict | None = None,
     accept: str = "application/xml",
 ) -> requests.Response:
-    """Make an authenticated GET request to the BW Modeling API."""
+    """Make an authenticated GET request to the BW Modeling API.
+
+    Older BW releases (e.g. classic BW 7.x on HANA) only serve older versions
+    of the versioned media types and answer 415 to newer ones. On a 415 for a
+    "...-vX_Y_Z+xml" type, older minor versions are tried in turn, and the one
+    that works is remembered for later calls.
+    """
     url = f"{conn.base_url}{path}"
-    headers = {
-        "Accept": accept,
-        "sap-client": conn.client,
-    }
-    response = requests.get(
-        url,
-        auth=(conn.username, conn.password),
-        headers=headers,
-        params=params,
-        verify=conn.verify_ssl,
-        timeout=60,
-    )
+
+    def _get(acc: str) -> requests.Response:
+        return requests.get(
+            url,
+            auth=(conn.username, conn.password),
+            headers={"Accept": acc, "sap-client": conn.client},
+            params=params,
+            verify=conn.verify_ssl,
+            timeout=60,
+        )
+
+    family_key = (conn.base_url, _MEDIA_VERSION_RE.sub("", accept))
+    response = _get(_ACCEPT_FALLBACK.get(family_key, accept))
+    if response.status_code == 415:
+        for older in _older_media_versions(accept):
+            candidate = _get(older)
+            if candidate.status_code != 415:
+                if candidate.ok:
+                    _ACCEPT_FALLBACK[family_key] = older
+                response = candidate
+                break
     response.raise_for_status()
     return response
+
+
+_MEDIA_VERSION_RE = re.compile(r"-v(\d+)_(\d+)_(\d+)(?=\+xml$)")
+# (base_url, media type without version) -> accept header that worked
+_ACCEPT_FALLBACK: dict[tuple[str, str], str] = {}
+
+
+def _older_media_versions(accept: str) -> list[str]:
+    """Older minor versions of a versioned media type, newest first."""
+    m = _MEDIA_VERSION_RE.search(accept)
+    if not m:
+        return []
+    major, minor = int(m.group(1)), int(m.group(2))
+    return [
+        _MEDIA_VERSION_RE.sub(f"-v{major}_{v}_0", accept)
+        for v in range(minor - 1, -1, -1)
+    ]
 
 
 def _parse_search_results(xml_text: str) -> list[dict]:
@@ -290,9 +323,11 @@ mcp = FastMCP(
         "                       them through synonyms on /BIC/E<name>.\n"
         "     - HANA calc view (HCPR part type calculationview, e.g.\n"
         "       <container>.B530.CompetitorPricing) -> get_hdi_object_source\n"
-        "                       (namespace 'B530'): full XML + nodes, joins,\n"
-        "                       filters, outputs. BW DEV only (ICF service\n"
-        "                       /sap/bc/zhdi_dump).\n"
+        "                       (HDI namespace 'B530' or HANA package): full XML\n"
+        "                       + nodes, joins, filters, outputs. Finds the store\n"
+        "                       itself: CTS_HOT_OBJECT (classic BW on HANA, read\n"
+        "                       with SQL) or CTS_HDI_OBJECT (BW/4HANA, read via\n"
+        "                       ICF service /sap/bc/zhdi_dump where it exists).\n"
         "     - ABAP code    -> search_abap_objects / get_abap_source\n"
         "                       (programs, classes + methods, FMs, CDS;\n"
         "                       e.g. a HANA transformation's AMDP class\n"
@@ -913,36 +948,94 @@ def _parse_hdi_calcview_summary(xml_text: str) -> dict:
     return summary
 
 
-@mcp.tool
-def get_hdi_object_source(namespace: str, object_pattern: str = "*", summarize: bool = True) -> dict:
-    """
-    Read the design-time source of SAP HANA HDI objects (calculation views
-    .hdbcalculationview, synonyms .hdbsynonym, ...) that the BW system manages
-    with "HTA for HDI" (transaction SCTS_HDI_DEPLOY, table CTS_HDI_OBJECT).
+_HANA_SOURCE_MAX_OBJECTS = 25
 
-    Uses the custom read-only ICF service /sap/bc/zhdi_dump (handler class
-    ZCL_HDI_OBJECT_HTTP). It exists in BW DEV (B4D) only - call it through
-    bw-modeling-dev; QAS / PRD return 403/404 unless it is transported.
 
-    Typical use: a CompositeProvider part of type "calculationview" (e.g.
-    ZBW4_HDI_CONTAINER_3177.B530.CompetitorPricing in B080_V18): namespace
-    "B530". Synonyms map the view's data sources to BW objects (e.g.
-    B530::KONH -> /BIC/EB080_O03 = Open ODS View B080_O03, see
-    get_open_ods_view).
+def _sql_literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
 
-    Args:
-        namespace: HDI namespace (e.g. "B530", "B620_PROM").
-        object_pattern: Object-name pattern, * wildcard, case-insensitive
-            (e.g. "*CompetitorPricing*"). Default "*" = all objects.
-        summarize: If True (default), also parse each calculation view into
-            data sources, nodes (joins, join attributes, filters, calculated
-            columns) and output columns.
 
-    Returns:
-        files: [{path, source}] with the full source text, plus a summary
-        per calculation view when summarize is True.
-    """
-    conn = BWConnection.from_env()
+def _sql_like(pattern: str) -> str:
+    """'*' -> '%' for LIKE (an exact name stays an equality-like LIKE)."""
+    return _sql_literal(pattern.replace("*", "%"))
+
+
+def _sql_rows(sql: str, row_number: int = 5000) -> tuple[list[dict], str]:
+    """Run Open SQL through the data preview; return (rows, error)."""
+    result = _run_freestyle_sql(sql, row_number, decode=False)
+    if "error" in result:
+        return [], f"{result['error']}: {result.get('detail', '')[:200]}"
+    return result.get("values", []), ""
+
+
+def _read_hot_objects(package: str, object_pattern: str) -> dict:
+    """HANA repository objects synced through HTA (classic BW on HANA):
+    table CTS_HOT_OBJECT. The XML is in HANA_CONTENT_CDATA, a character
+    STRING, which the data preview returns in full."""
+    meta, err = _sql_rows(
+        "SELECT hana_package_id, hana_object_name, hana_object_suffix\n"
+        "FROM cts_hot_object\n"
+        f"WHERE hana_package_id LIKE {_sql_like(package)}\n"
+        "AND abap_status = 'A'"
+    )
+    if err:
+        return {"error": err, "files": []}
+    pattern = (object_pattern or "*").lower()
+    matches = [
+        r for r in meta
+        if fnmatch.fnmatchcase((r.get("HANA_OBJECT_NAME") or "").lower(), pattern)
+    ]
+    result: dict = {"files": [], "matched": len(matches)}
+    if len(matches) > _HANA_SOURCE_MAX_OBJECTS:
+        result["note"] = (f"{len(matches)} objects match; only the first {_HANA_SOURCE_MAX_OBJECTS} "
+                          "are returned - narrow object_pattern")
+    for r in matches[:_HANA_SOURCE_MAX_OBJECTS]:
+        pkg, name, suffix = r.get("HANA_PACKAGE_ID", ""), r.get("HANA_OBJECT_NAME", ""), r.get("HANA_OBJECT_SUFFIX", "")
+        rows, err = _sql_rows(
+            "SELECT hana_content_cdata\n"
+            "FROM cts_hot_object\n"
+            f"WHERE hana_package_id = {_sql_literal(pkg)}\n"
+            f"AND hana_object_name = {_sql_literal(name)}\n"
+            f"AND hana_object_suffix = {_sql_literal(suffix)}\n"
+            "AND abap_status = 'A'",
+            row_number=1,
+        )
+        entry: dict = {"path": f"{pkg}/{name}.{suffix}"}
+        if err:
+            entry["error"] = err
+        else:
+            source = (rows[0].get("HANA_CONTENT_CDATA") or "") if rows else ""
+            entry["source"] = source
+            entry["sizeChars"] = len(source)
+            if not source:
+                entry["note"] = ("HANA_CONTENT_CDATA is empty: the content is binary (HANA_CONTENT_BDATA), "
+                                 "which the data preview truncates to 128 bytes")
+        result["files"].append(entry)
+    return result
+
+
+def _read_hdi_objects(conn: "BWConnection", namespace: str, object_pattern: str) -> dict:
+    """HDI objects managed by HTA for HDI (BW/4HANA): table CTS_HDI_OBJECT.
+    The content is a RAWSTRING the data preview cuts at 128 bytes, so it is
+    read through the read-only ICF service /sap/bc/zhdi_dump."""
+    meta, err = _sql_rows(
+        "SELECT hdi_object_path, hdi_object_name, hdi_object_suffix, hdi_content_size\n"
+        "FROM cts_hdi_object\n"
+        f"WHERE hdi_namespace LIKE {_sql_like(namespace)}\n"
+        "AND abap_status = 'A'"
+    )
+    if err:
+        return {"error": err, "files": []}
+    pattern = (object_pattern or "*").lower()
+    listed = [
+        {"path": f"{r.get('HDI_OBJECT_PATH', '')}/{r.get('HDI_OBJECT_NAME', '')}.{r.get('HDI_OBJECT_SUFFIX', '')}",
+         "sizeBytes": r.get("HDI_CONTENT_SIZE", "")}
+        for r in meta
+        if fnmatch.fnmatchcase((r.get("HDI_OBJECT_NAME") or "").lower(), pattern)
+    ]
+    if not listed:
+        return {"files": [], "matched": 0}
+
     try:
         response = requests.get(
             f"{conn.base_url}/sap/bc/zhdi_dump",
@@ -953,22 +1046,104 @@ def get_hdi_object_source(namespace: str, object_pattern: str = "*", summarize: 
             timeout=120,
         )
     except requests.exceptions.RequestException as e:
-        return {"error": f"{type(e).__name__}: {e}"}
+        return {"error": f"{type(e).__name__}: {e}", "objects": listed, "files": []}
     if response.status_code != 200:
         hint = ""
         if response.status_code in (403, 404) and "Service cannot be reached" in response.text:
-            hint = " - service /sap/bc/zhdi_dump is missing or inactive in this system (it exists in BW DEV)"
-        return {"error": f"HTTP {response.status_code}: {response.reason}{hint}",
-                "namespace": namespace, "objectPattern": object_pattern}
+            hint = (" - the read-only ICF service /sap/bc/zhdi_dump (handler ZCL_HDI_OBJECT_HTTP) is missing "
+                    "or inactive in this system; the objects exist (see 'objects') but their binary content "
+                    "cannot be read in full with SQL")
+        return {"error": f"HTTP {response.status_code}: {response.reason}{hint}", "objects": listed, "files": []}
 
     parts = re.split(r"^===== (.+)$", response.text, flags=re.M)
-    files = []
-    for path, source in zip(parts[1::2], parts[2::2]):
-        entry: dict = {"path": path.strip(), "source": source.strip()}
-        if summarize and path.strip().endswith(".hdbcalculationview"):
-            entry["summary"] = _parse_hdi_calcview_summary(source.strip())
-        files.append(entry)
-    return {"namespace": namespace, "objectPattern": object_pattern, "fileCount": len(files), "files": files}
+    files = [{"path": path.strip(), "source": source.strip(), "sizeChars": len(source.strip())}
+             for path, source in zip(parts[1::2], parts[2::2])]
+    return {"files": files, "matched": len(listed)}
+
+
+@mcp.tool
+def get_hdi_object_source(
+    namespace: str,
+    object_pattern: str = "*",
+    summarize: bool = True,
+    repository: str = "auto",
+) -> dict:
+    """
+    Read the design-time source (XML) of SAP HANA calculation views and other
+    HANA objects that the BW system transports through HTA, from whichever
+    store holds them:
+
+      - "hot": classic HANA repository (XS classic, typical for BW on HANA
+        7.x): table CTS_HOT_OBJECT, addressed by HANA package (e.g.
+        "my.company.views"); runtime name _SYS_BIC."<package>/<VIEW>".
+        Read with Open SQL - HANA_CONTENT_CDATA is a character STRING the
+        data preview returns in full.
+      - "hdi": HDI containers (BW/4HANA, HANA 2): table CTS_HDI_OBJECT,
+        addressed by HDI namespace (e.g. "B530"); a CompositeProvider part
+        of type calculationview looks like <container>.B530.CompetitorPricing.
+        The content is a RAWSTRING the data preview truncates to 128 bytes,
+        so it is read through the custom read-only ICF service
+        /sap/bc/zhdi_dump (ZCL_HDI_OBJECT_HTTP). If that service is missing,
+        the objects are still listed with an explanation.
+      - "auto" (default): HOT first, then HDI - whichever holds a match.
+
+    Synonyms (.hdbsynonym) map a view's data sources to BW objects, e.g.
+    B530::KONH -> /BIC/EB080_O03 = Open ODS View B080_O03 (see
+    get_open_ods_view).
+
+    Args:
+        namespace: HDI namespace or HANA package; * wildcard allowed
+            (e.g. "B530", "zhr.views", "zhr*").
+        object_pattern: Object-name pattern, * wildcard, case-insensitive
+            (e.g. "*CompetitorPricing*", "ZHR_*_CV"). Default "*".
+        summarize: If True (default), also parse each calculation view into
+            data sources, nodes (joins, join attributes, filters, calculated
+            columns) and output columns.
+        repository: "auto" (default), "hot" or "hdi".
+
+    Returns:
+        repository used, files: [{path, source, sizeChars, summary}], and
+        notes/errors from the stores that were checked.
+    """
+    repository = (repository or "auto").lower()
+    if repository not in ("auto", "hot", "hdi"):
+        return {"error": "repository must be 'auto', 'hot' or 'hdi'"}
+    conn = BWConnection.from_env()
+    checked: dict = {}
+    chosen = ""
+    found: dict = {}
+
+    if repository in ("auto", "hot"):
+        hot = _read_hot_objects(namespace.strip(), object_pattern)
+        checked["hot"] = {k: v for k, v in hot.items() if k != "files"} | {"objects": len(hot.get("files", []))}
+        if hot.get("files"):
+            chosen, found = "hot", hot
+    if not chosen and repository in ("auto", "hdi"):
+        hdi = _read_hdi_objects(conn, namespace.strip(), object_pattern)
+        checked["hdi"] = {k: v for k, v in hdi.items() if k != "files"} | {"objects": len(hdi.get("files", []))}
+        if hdi.get("files"):
+            chosen, found = "hdi", hdi
+        elif hdi.get("objects"):
+            # Objects exist but the content could not be read (service missing)
+            return {"repository": "hdi", "namespace": namespace, "objectPattern": object_pattern,
+                    "error": hdi.get("error", ""), "objects": hdi["objects"], "checked": checked}
+
+    if not chosen:
+        return {"namespace": namespace, "objectPattern": object_pattern,
+                "error": "No matching HANA objects in the checked stores", "checked": checked}
+
+    files = found["files"]
+    if summarize:
+        for f in files:
+            if f.get("source") and f["path"].endswith(("calculationview", ".hdbcalculationview")):
+                f["summary"] = _parse_hdi_calcview_summary(f["source"])
+    result = {"repository": chosen, "namespace": namespace, "objectPattern": object_pattern,
+              "fileCount": len(files), "files": files}
+    if found.get("note"):
+        result["note"] = found["note"]
+    if len(checked) > 1:
+        result["checked"] = checked
+    return result
 
 
 @mcp.tool
