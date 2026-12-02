@@ -5,12 +5,14 @@ Exposes SAP BW4/HANA modeling resources (InfoAreas, InfoObjects, ADSOs,
 CompositeProviders, Queries, etc.) as MCP tools via FastMCP.
 """
 
+import calendar
 import copy
 import json
 import os
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from datetime import date
 from urllib.parse import quote
 
 import requests
@@ -49,6 +51,7 @@ OBJECT_TYPES = {
     "DTP": "Data Transfer Process",
     "MPRO": "MultiProvider",
     "ODSO": "DataStore Object (classic)",
+    "FBPA": "Open ODS View",
 }
 
 # ---------------------------------------------------------------------------
@@ -260,7 +263,8 @@ mcp = FastMCP(
         "OBJECT TYPE CODES (used by search_bw_objects / get_object_details):\n"
         "  AREA=InfoArea, IOBJ=InfoObject, ADSO=DataStore Object (advanced),\n"
         "  HCPR=CompositeProvider, QUERY=Query, TRFN=Transformation,\n"
-        "  DTP=Data Transfer Process, MPRO=MultiProvider, ODSO=classic DSO.\n"
+        "  DTP=Data Transfer Process, MPRO=MultiProvider, ODSO=classic DSO,\n"
+        "  FBPA=Open ODS View.\n"
         "\n"
         "TYPICAL WORKFLOW - explore, then drill into details:\n"
         "  1. Discover objects: search_bw_objects (any type) or the typed\n"
@@ -279,6 +283,16 @@ mcp = FastMCP(
         "                       joins; include_nodes / include_mappings /\n"
         "                       include_lineage for node graph, field\n"
         "                       assignments and field lineage)\n"
+        "     - Open ODS View (FBPA) -> get_open_ods_view (what it reads:\n"
+        "                       remote S/4 table via SDA, local table,\n"
+        "                       calc view or DataSource; keys, fields and\n"
+        "                       source-field mapping). HANA calc views reach\n"
+        "                       them through synonyms on /BIC/E<name>.\n"
+        "     - HANA calc view (HCPR part type calculationview, e.g.\n"
+        "       <container>.B530.CompetitorPricing) -> get_hdi_object_source\n"
+        "                       (namespace 'B530'): full XML + nodes, joins,\n"
+        "                       filters, outputs. BW DEV only (ICF service\n"
+        "                       /sap/bc/zhdi_dump).\n"
         "     - ABAP code    -> search_abap_objects / get_abap_source\n"
         "                       (programs, classes + methods, FMs, CDS;\n"
         "                       e.g. a HANA transformation's AMDP class\n"
@@ -295,6 +309,19 @@ mcp = FastMCP(
         "  '<HCPR or ADSO name>' (e.g. 'B080_V05'). Do not use info_area for\n"
         "  queries. For a full picture of one query, combine get_query_structure\n"
         "  with get_query_filters.\n"
+        "\n"
+        "RAW TABLES, USAGE AND LOADS:\n"
+        "  - run_sql_query          -> ad-hoc ABAP Open SQL SELECT on any\n"
+        "                              table/view (master data, ADSO tables)\n"
+        "  - get_query_usage_stats  -> how much queries are used (sessions,\n"
+        "                              executions, users, active days) from\n"
+        "                              RVCOLAPSTATAC, filtered by InfoArea /\n"
+        "                              provider / query / user and grouped\n"
+        "                              by infoarea, infoprovider, query,\n"
+        "                              user, day or month. Prefer it over\n"
+        "                              hand-written SQL on the statistics.\n"
+        "  - get_provider_last_load -> last load date of an ADSO (from\n"
+        "                              RSPMREQUEST) - is it still loaded?\n"
         "\n"
         "Use check_connection first if calls fail, to confirm connectivity/auth."
     ),
@@ -609,6 +636,9 @@ def get_object_details(
         "DEST": "application/vnd.sap.bw.modeling.dest-v1_0_0+xml",
     }
 
+    if object_type in ("FBPA", "FBP"):
+        return _open_ods_view_details(object_name)
+
     path = type_paths.get(object_type)
     if not path:
         return {"error": f"Unsupported object type: {object_type}. Use one of: {list(type_paths.keys())}"}
@@ -633,6 +663,312 @@ def get_object_details(
         return details
     except requests.exceptions.HTTPError as e:
         return {"error": f"HTTP {e.response.status_code}: {e.response.reason}", "object": object_name}
+
+
+# Source object types of an Open ODS View (sourceObject/@objectType)
+_FBP_SOURCE_TYPES = {
+    "FED": "Remote table via SAP HANA Smart Data Access (virtual table, read live)",
+    "TAB": "Database table or view in a local schema",
+    "DBVIEW": "Database view",
+    "CV": "SAP HANA calculation view",
+    "ODP": "ODP source (DataSource / extractor)",
+    "ADSO": "DataStore Object (advanced)",
+    "RSDS": "DataSource",
+    "TRCS": "InfoSource",
+}
+
+
+def _parse_open_ods_view(xml_text: str) -> dict:
+    """Parse the Fbp:openODSView document of /sap/bw/modeling/fbp/{name}."""
+    root = ET.fromstring(xml_text)
+
+    def _local(tag: str) -> str:
+        return tag.split("}")[-1] if "}" in tag else tag
+
+    def _attrs(elem) -> dict:
+        return {_local(k): v for k, v in elem.attrib.items()}
+
+    result: dict = {
+        "name": root.attrib.get("name", ""),
+        "fieldNamePrefix": root.attrib.get("fieldNamePrefix", ""),
+        "hanaRuntimeOptimization": root.attrib.get("hanaRuntimeOptimization", ""),
+    }
+
+    # Metadata
+    for child in root:
+        tag = _local(child.tag)
+        if tag == "endUserTexts":
+            result["description"] = child.attrib.get("label", "")
+        elif tag == "tlogoProperties":
+            a = _attrs(child)
+            result.update({
+                "responsible": a.get("responsible", ""),
+                "createdBy": a.get("createdBy", ""),
+                "createdAt": a.get("createdAt", ""),
+                "changedBy": a.get("changedBy", ""),
+                "changedAt": a.get("changedAt", ""),
+                "masterSystem": a.get("masterSystem", ""),
+                "version": a.get("version", ""),
+            })
+            for g in child:
+                gt = _local(g.tag)
+                if gt == "infoArea":
+                    result["infoArea"] = (g.text or "").strip()
+                elif gt == "packageRef":
+                    result["package"] = _attrs(g).get("name", "")
+                elif gt == "objectStatus":
+                    result["objectStatus"] = (g.text or "").strip()
+
+    # Semantics (FACTS / MASTER / TEXTS): source, keys, fields, mappings, filters
+    semantics = []
+    for sem in [e for e in root if _local(e.tag) == "semantics"]:
+        sem_info: dict = {
+            "name": sem.attrib.get("name", ""),
+            "dataCategory": sem.attrib.get("dataCategory", ""),
+            "keys": [],
+            "sources": [],
+            "filters": [],
+        }
+        fields: dict = {}
+        for el in sem:
+            tag = _local(el.tag)
+            if tag == "element":
+                props = {
+                    g.attrib.get("name"): g.attrib.get("value")
+                    for g in el if _local(g.tag) == "genericProperty"
+                }
+                label = next((g.attrib.get("label", "") for g in el if _local(g.tag) == "endUserTexts"), "")
+                lp = next((g for g in el if _local(g.tag) == "localProperties"), None)
+                kind = _attrs(lp).get("type", "").split(":")[-1] if lp is not None else ""
+                fields[el.attrib.get("name", "")] = {
+                    "name": el.attrib.get("name", ""),
+                    "label": label,
+                    "dataType": props.get("DTA_DATATP", ""),
+                    "length": (props.get("DTA_INTLEN") or "").lstrip("0") or "0",
+                    "decimals": (props.get("DTA_DECIMALS") or "").lstrip("0") or "0",
+                    "aggregation": el.attrib.get("aggregationBehavior", ""),
+                    "kind": kind,
+                }
+            elif tag == "keyElement":
+                sem_info["keys"].append((el.text or "").split("/")[-1])
+            elif tag == "input":
+                src: dict = {"alias": el.attrib.get("alias", "")}
+                mappings = []
+                for g in el.iter():
+                    gt = _local(g.tag)
+                    if gt == "sourceObject":
+                        a = _attrs(g)
+                        src.update({
+                            "objectType": a.get("objectType", ""),
+                            "objectTypeText": _FBP_SOURCE_TYPES.get(a.get("objectType", ""), ""),
+                            "objectName": a.get("objectName", ""),
+                            "dbSchema": a.get("dbSchema", ""),
+                            "remoteSource": a.get("remoteSource", ""),
+                            "remoteDb": "" if a.get("remoteDb") == "<NULL>" else a.get("remoteDb", ""),
+                        })
+                    elif gt == "sourceSystem":
+                        src["sourceSystem"] = g.attrib.get("system", "")
+                    elif gt == "mapping":
+                        a = _attrs(g)
+                        if a.get("targetName"):
+                            mappings.append((a.get("targetName"), a.get("sourceName", "")))
+                    elif gt in ("filter", "filterExpression", "whereClause"):
+                        sem_info["filters"].append({"tag": gt, **_attrs(g), "text": (g.text or "").strip()})
+                src["mappedFieldCount"] = len(mappings)
+                sem_info["sources"].append(src)
+                for target, source in mappings:
+                    if target in fields:
+                        fields[target]["sourceField"] = source
+            elif tag == "sourceObject":
+                # The source sits beside <input> (not inside it): attach it to the
+                # input it belongs to, or record it on its own.
+                a = _attrs(el)
+                obj = {
+                    "objectType": a.get("objectType", ""),
+                    "objectTypeText": _FBP_SOURCE_TYPES.get(a.get("objectType", ""), ""),
+                    "objectName": a.get("objectName", ""),
+                    "dbSchema": a.get("dbSchema", ""),
+                    "remoteSource": a.get("remoteSource", ""),
+                    "remoteDb": "" if a.get("remoteDb") == "<NULL>" else a.get("remoteDb", ""),
+                }
+                system = next((g.attrib.get("system", "") for g in el if _local(g.tag) == "sourceSystem"), "")
+                if system:
+                    obj["sourceSystem"] = system
+                target = next((s for s in sem_info["sources"] if "objectName" not in s), None)
+                if target is None:
+                    target = {}
+                    sem_info["sources"].append(target)
+                target.update(obj)
+            elif tag in ("filter", "filterExpression"):
+                sem_info["filters"].append({"tag": tag, **_attrs(el), "text": (el.text or "").strip()})
+        sem_info["fieldCount"] = len(fields)
+        sem_info["fields"] = list(fields.values())
+        semantics.append(sem_info)
+
+    result["semantics"] = semantics
+    return result
+
+
+@mcp.tool
+def get_open_ods_view(object_name: str) -> dict:
+    """
+    Get the definition of an Open ODS View (object type FBPA, e.g. B080_O03):
+    what it reads and its fields.
+
+    Returns per semantics (FACTS / MASTER / TEXTS):
+      - sources: objectType (FED = remote table via Smart Data Access, read
+        live from the source system; TAB = local table/view; CV = HANA
+        calculation view; ODP / RSDS = DataSource ...), objectName (e.g. KONH),
+        dbSchema, remoteSource, sourceSystem
+      - keys: key fields
+      - fields: name, label, data type, length, decimals, aggregation and the
+        source field each is mapped from
+      - filters, when the view restricts its source
+    plus description, InfoArea, package and change metadata.
+
+    Open ODS Views appear as part providers of CompositeProviders and, through
+    their generated view /BIC/E<name>, as synonym targets of HANA calculation
+    views (e.g. B530.CompetitorPricing reads B080_O03 / O04 / O05).
+
+    Args:
+        object_name: Technical name of the Open ODS View (e.g. "B080_O03").
+    """
+    return _open_ods_view_details(object_name)
+
+
+def _open_ods_view_details(object_name: str) -> dict:
+    """Fetch and parse an Open ODS View (shared by get_open_ods_view and get_object_details)."""
+    conn = BWConnection.from_env()
+    name = object_name.strip().upper()
+    try:
+        response = _bw_request(
+            conn,
+            f"/sap/bw/modeling/fbp/{name.lower()}/a",
+            accept="application/vnd.sap.bw.modeling.fbp-v1_0_0+xml",
+        )
+    except requests.exceptions.HTTPError as e:
+        return {"error": f"HTTP {e.response.status_code}: {e.response.reason}", "object": name}
+    details = _parse_open_ods_view(response.text)
+    details["objectName"] = name
+    details["objectType"] = "FBPA"
+    details["typeName"] = OBJECT_TYPES["FBPA"]
+    return details
+
+
+def _parse_hdi_calcview_summary(xml_text: str) -> dict:
+    """Summarise a .hdbcalculationview: data sources, nodes (type, inputs,
+    join type/attributes, filters, calculated columns) and output columns."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as e:
+        return {"parseError": str(e)}
+
+    def _local(tag: str) -> str:
+        return tag.split("}")[-1] if "}" in tag else tag
+
+    def _xsi_type(elem) -> str:
+        for k, v in elem.attrib.items():
+            if _local(k) == "type":
+                return v.split(":")[-1]
+        return ""
+
+    summary: dict = {"id": root.attrib.get("id", ""), "dataCategory": root.attrib.get("dataCategory", "")}
+    summary["dataSources"] = [
+        {"id": ds.attrib.get("id", ""),
+         "resourceUri": next(((c.text or "").strip() for c in ds if _local(c.tag) == "resourceUri"), "")}
+        for ds in root.iter() if _local(ds.tag) == "DataSource"
+    ]
+    nodes = []
+    for cv in root.iter():
+        if _local(cv.tag) != "calculationView":
+            continue
+        node = {
+            "id": cv.attrib.get("id", ""),
+            "type": _xsi_type(cv),
+            "joinType": cv.attrib.get("joinType", ""),
+            "cardinality": cv.attrib.get("cardinality", ""),
+            "inputs": [i.attrib.get("node", "").lstrip("#") for i in cv if _local(i.tag) == "input"],
+            "joinAttributes": [j.attrib.get("name", "") for j in cv if _local(j.tag) == "joinAttribute"],
+            "filters": [(f.text or "").strip() for f in cv.iter() if _local(f.tag) == "filter"],
+            "calculatedColumns": [
+                {"id": c.attrib.get("id", ""),
+                 "formula": next(((g.text or "").strip() for g in c.iter() if _local(g.tag) == "formula"), "")}
+                for c in cv.iter() if _local(c.tag) == "calculatedViewAttribute"
+            ],
+        }
+        nodes.append({k: v for k, v in node.items() if k == "id" or v not in ("", [])})
+    summary["nodes"] = nodes
+    outputs = []
+    for el in root.iter():
+        tag = _local(el.tag)
+        if tag in ("attribute", "measure") and el.attrib.get("id"):
+            km = next((k for k in el if _local(k.tag) in ("keyMapping", "measureMapping")), None)
+            outputs.append({
+                "id": el.attrib["id"],
+                "kind": tag,
+                "source": f"{km.attrib.get('columnObjectName', '')}.{km.attrib.get('columnName', '')}" if km is not None else "",
+                "aggregation": el.attrib.get("aggregationType", ""),
+            })
+    summary["outputColumns"] = outputs
+    return summary
+
+
+@mcp.tool
+def get_hdi_object_source(namespace: str, object_pattern: str = "*", summarize: bool = True) -> dict:
+    """
+    Read the design-time source of SAP HANA HDI objects (calculation views
+    .hdbcalculationview, synonyms .hdbsynonym, ...) that the BW system manages
+    with "HTA for HDI" (transaction SCTS_HDI_DEPLOY, table CTS_HDI_OBJECT).
+
+    Uses the custom read-only ICF service /sap/bc/zhdi_dump (handler class
+    ZCL_HDI_OBJECT_HTTP). It exists in BW DEV (B4D) only - call it through
+    bw-modeling-dev; QAS / PRD return 403/404 unless it is transported.
+
+    Typical use: a CompositeProvider part of type "calculationview" (e.g.
+    ZBW4_HDI_CONTAINER_3177.B530.CompetitorPricing in B080_V18): namespace
+    "B530". Synonyms map the view's data sources to BW objects (e.g.
+    B530::KONH -> /BIC/EB080_O03 = Open ODS View B080_O03, see
+    get_open_ods_view).
+
+    Args:
+        namespace: HDI namespace (e.g. "B530", "B620_PROM").
+        object_pattern: Object-name pattern, * wildcard, case-insensitive
+            (e.g. "*CompetitorPricing*"). Default "*" = all objects.
+        summarize: If True (default), also parse each calculation view into
+            data sources, nodes (joins, join attributes, filters, calculated
+            columns) and output columns.
+
+    Returns:
+        files: [{path, source}] with the full source text, plus a summary
+        per calculation view when summarize is True.
+    """
+    conn = BWConnection.from_env()
+    try:
+        response = requests.get(
+            f"{conn.base_url}/sap/bc/zhdi_dump",
+            auth=(conn.username, conn.password),
+            params={"sap-client": conn.client, "ns": namespace.strip(), "obj": object_pattern or "*"},
+            headers={"Accept": "text/plain"},
+            verify=conn.verify_ssl,
+            timeout=120,
+        )
+    except requests.exceptions.RequestException as e:
+        return {"error": f"{type(e).__name__}: {e}"}
+    if response.status_code != 200:
+        hint = ""
+        if response.status_code in (403, 404) and "Service cannot be reached" in response.text:
+            hint = " - service /sap/bc/zhdi_dump is missing or inactive in this system (it exists in BW DEV)"
+        return {"error": f"HTTP {response.status_code}: {response.reason}{hint}",
+                "namespace": namespace, "objectPattern": object_pattern}
+
+    parts = re.split(r"^===== (.+)$", response.text, flags=re.M)
+    files = []
+    for path, source in zip(parts[1::2], parts[2::2]):
+        entry: dict = {"path": path.strip(), "source": source.strip()}
+        if summarize and path.strip().endswith(".hdbcalculationview"):
+            entry["summary"] = _parse_hdi_calcview_summary(source.strip())
+        files.append(entry)
+    return {"namespace": namespace, "objectPattern": object_pattern, "fileCount": len(files), "files": files}
 
 
 @mcp.tool
@@ -3903,6 +4239,17 @@ def run_sql_query(sql_query: str, row_number: int = 100, decode: bool = True) ->
           - executedQuery: the actual ABAP statement the server ran
           - queryExecutionTimeSeconds
     """
+    return _run_freestyle_sql(sql_query, row_number, decode)
+
+
+def _run_freestyle_sql(sql_query: str, row_number: int, decode: bool = True) -> dict:
+    """POST an Open SQL statement to the ADT freestyle data preview and
+    parse the result. On HTTP failure returns {error, detail, sqlQuery}.
+
+    The service mangles a long single-line statement (it wraps at a fixed
+    width, splitting keywords), so callers building SQL should put each
+    clause on its own line.
+    """
     conn = BWConnection.from_env()
 
     try:
@@ -3928,6 +4275,319 @@ def run_sql_query(sql_query: str, row_number: int = 100, decode: bool = True) ->
 
     result = _parse_datapreview_response(response.text, decode)
     return {"sqlQuery": sql_query, **result}
+
+
+# ---------------------------------------------------------------------------
+# Query usage statistics / provider load tools
+# ---------------------------------------------------------------------------
+
+# group_by key -> RVCOLAPSTATAC column. "month" has no column: it is rolled
+# up in Python from CALDAY (SQL string functions are avoided on purpose).
+_USAGE_GROUP_COLUMNS = {
+    "infoarea": "infoarea",
+    "infoprovider": "infoprov",
+    "query": "objname",
+    "user": "username",
+    "day": "calday",
+}
+_USAGE_GROUP_KEYS = (*_USAGE_GROUP_COLUMNS, "month")
+
+# Upper bound on grouped rows fetched; sorting/top_n happen in Python, so
+# all groups have to come back. Truncation is reported if this is hit.
+_USAGE_MAX_ROWS = 100000
+
+_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_]+\*?$")
+
+
+def _name_condition(column: str, value: str, label: str) -> str:
+    """Build "<column> = 'X'" or "<column> LIKE 'X%'" for a validated name.
+
+    Only alphanumerics, '_' and a single trailing '*' are accepted, so the
+    value can be embedded in the SQL literal without escaping.
+    """
+    value = value.strip()
+    if not _NAME_PATTERN.match(value):
+        raise ValueError(
+            f"Invalid {label} {value!r}: only letters, digits, '_' and a "
+            "trailing '*' wildcard are allowed."
+        )
+    value = value.upper()
+    if value.endswith("*"):
+        return f"{column} LIKE '{value[:-1]}%'"
+    return f"{column} = '{value}'"
+
+
+def _months_before(day: date, months: int) -> date:
+    """Same day-of-month `months` earlier, clamped to the month's length."""
+    month_index = day.year * 12 + (day.month - 1) - months
+    year, month = divmod(month_index, 12)
+    month += 1
+    return date(year, month, min(day.day, calendar.monthrange(year, month)[1]))
+
+
+@mcp.tool
+def get_query_usage_stats(
+    infoprovider: str = "",
+    infoarea: str = "",
+    query: str = "",
+    user: str = "",
+    date_from: str = "",
+    date_to: str = "",
+    group_by: list[str] | str | None = None,
+    top_n: int = 50,
+    queries_only: bool = True,
+) -> dict:
+    """
+    Report how much BW queries are actually used - sessions, navigation
+    steps, distinct users and active days - from the BW/4HANA OLAP
+    statistics view RVCOLAPSTATAC.
+
+    Use this for questions like "which queries on B091 are used most?",
+    "who runs B080_V19_Q001?", "is this provider still used?" or "usage by
+    month". It reads the statistics through the same ADT SQL path as
+    run_sql_query; only queries/providers with OLAP statistics enabled are
+    recorded there.
+
+    Metrics, one row per group (sorted by sessions, descending):
+      - sessions    = COUNT(DISTINCT SESSIONUID) - one per query opening
+      - executions  = COUNT(DISTINCT STEPUID) - one per navigation
+                      step / refresh
+      - users       = COUNT(DISTINCT USERNAME)
+      - active_days = COUNT(DISTINCT CALDAY)
+      - first_run / last_run = MIN / MAX(CALDAY)
+
+    Args:
+        infoprovider: InfoProvider/CompositeProvider (INFOPROV), e.g.
+            'B091_V11', or with a trailing wildcard 'B091*'.
+        infoarea: InfoArea (INFOAREA), e.g. 'B091' or 'B091*'.
+        query: Query technical name (OBJNAME), e.g. 'B091_V11_Q001';
+            trailing '*' allowed.
+        user: Filter on USERNAME; trailing '*' allowed.
+        date_from: Start date yyyy-mm-dd. Default: 6 months before date_to.
+        date_to: End date yyyy-mm-dd (inclusive). Default: today.
+        group_by: One or more of infoarea, infoprovider, query, user, day,
+            month (list, or a comma-separated string). Default:
+            ['infoprovider', 'query'].
+        top_n: Max groups returned (default 50; 0 = all).
+        queries_only: If True (default) keep only OBJNAME LIKE '%_Q%',
+            i.e. query executions rather than other OLAP objects. Note '_'
+            is a LIKE single-character wildcard here, so this matches any
+            name with a 'Q' after its first character.
+
+    Returns:
+        Dictionary with dateRange {from, to}, filters (the effective
+        filters used), groupBy, queriesOnly, totalGroups, returnedGroups,
+        rows (the metrics per group), sqlQuery, truncated (True if the
+        grouped SQL result hit the row cap, making totals incomplete) and
+        notes.
+    """
+    # --- group_by -----------------------------------------------------------
+    if group_by is None or group_by == "" or group_by == []:
+        group_keys = ["infoprovider", "query"]
+    elif isinstance(group_by, str):
+        group_keys = [g.strip().lower() for g in group_by.split(",") if g.strip()]
+    else:
+        group_keys = [str(g).strip().lower() for g in group_by if str(g).strip()]
+    unknown = [g for g in group_keys if g not in _USAGE_GROUP_KEYS]
+    if unknown:
+        return {
+            "error": f"Unknown group_by value(s): {unknown}. "
+            f"Allowed: {list(_USAGE_GROUP_KEYS)}"
+        }
+    group_keys = list(dict.fromkeys(group_keys))  # dedupe, keep order
+    by_month = "month" in group_keys
+
+    # --- dates --------------------------------------------------------------
+    try:
+        end = date.fromisoformat(date_to) if date_to else date.today()
+        start = date.fromisoformat(date_from) if date_from else _months_before(end, 6)
+    except ValueError as e:
+        return {"error": f"Invalid date (expected yyyy-mm-dd): {e}"}
+    if start > end:
+        return {"error": f"date_from {start} is after date_to {end}."}
+
+    # --- WHERE --------------------------------------------------------------
+    filters = {}
+    where = [f"calday BETWEEN '{start:%Y%m%d}' AND '{end:%Y%m%d}'"]
+    try:
+        for label, column, value in (
+            ("infoarea", "infoarea", infoarea),
+            ("infoprovider", "infoprov", infoprovider),
+            ("query", "objname", query),
+            ("user", "username", user),
+        ):
+            if value and value.strip():
+                where.append(_name_condition(column, value, label))
+                filters[label] = value.strip().upper()
+    except ValueError as e:
+        return {"error": str(e)}
+    if queries_only:
+        where.append("objname LIKE '%_Q%'")
+
+    # --- SELECT / GROUP BY --------------------------------------------------
+    # For month grouping, distinct users/days can't be summed across days,
+    # so fetch per (dims, day, user) and roll up in Python instead.
+    dim_columns = [_USAGE_GROUP_COLUMNS[g] for g in group_keys if g != "month"]
+    if by_month:
+        sql_group_columns = list(dict.fromkeys([*dim_columns, "calday", "username"]))
+        aggregates = [
+            "COUNT( DISTINCT sessionuid ) AS sessions",
+            "COUNT( DISTINCT stepuid ) AS executions",
+        ]
+    else:
+        sql_group_columns = dim_columns
+        aggregates = [
+            "COUNT( DISTINCT sessionuid ) AS sessions",
+            "COUNT( DISTINCT stepuid ) AS executions",
+            "COUNT( DISTINCT username ) AS users",
+            "COUNT( DISTINCT calday ) AS active_days",
+            "MIN( calday ) AS first_run",
+            "MAX( calday ) AS last_run",
+        ]
+
+    # One clause per line - the freestyle service breaks long single lines.
+    lines = ["SELECT"]
+    select_items = [*sql_group_columns, *aggregates]
+    lines += [f"{item}," for item in select_items[:-1]] + [select_items[-1]]
+    lines.append("FROM rvcolapstatac")
+    lines.append(f"WHERE {where[0]}")
+    lines += [f"AND {cond}" for cond in where[1:]]
+    if sql_group_columns:
+        lines.append("GROUP BY " + ", ".join(sql_group_columns))
+    sql = "\n".join(lines)
+
+    result = _run_freestyle_sql(sql, _USAGE_MAX_ROWS)
+    if "error" in result:
+        return result
+    sql_rows = result["values"]
+
+    def _dim_values(row: dict) -> dict:
+        out = {}
+        for g in group_keys:
+            if g == "month":
+                calday = row.get("CALDAY") or ""
+                out["month"] = calday[:7]  # decoded as yyyy-mm-dd
+            else:
+                out[g] = row.get(_USAGE_GROUP_COLUMNS[g].upper())
+        return out
+
+    if by_month:
+        groups: dict[tuple, dict] = {}
+        for row in sql_rows:
+            dims = _dim_values(row)
+            key = tuple(dims.values())
+            acc = groups.setdefault(
+                key,
+                {**dims, "sessions": 0, "executions": 0, "_users": set(), "_days": set()},
+            )
+            acc["sessions"] += row.get("SESSIONS") or 0
+            acc["executions"] += row.get("EXECUTIONS") or 0
+            acc["_users"].add(row.get("USERNAME"))
+            acc["_days"].add(row.get("CALDAY"))
+        rows = []
+        for acc in groups.values():
+            days = sorted(d for d in acc.pop("_days") if d)
+            acc["users"] = len(acc.pop("_users"))
+            acc["active_days"] = len(days)
+            acc["first_run"] = days[0] if days else None
+            acc["last_run"] = days[-1] if days else None
+            rows.append(acc)
+    else:
+        rows = [
+            {
+                **_dim_values(row),
+                "sessions": row.get("SESSIONS"),
+                "executions": row.get("EXECUTIONS"),
+                "users": row.get("USERS"),
+                "active_days": row.get("ACTIVE_DAYS"),
+                "first_run": row.get("FIRST_RUN"),
+                "last_run": row.get("LAST_RUN"),
+            }
+            for row in sql_rows
+        ]
+
+    rows.sort(key=lambda r: (-(r["sessions"] or 0), -(r["executions"] or 0)))
+    total_groups = len(rows)
+    if top_n and top_n > 0:
+        rows = rows[:top_n]
+
+    notes = []
+    truncated = result.get("totalRows", 0) > result.get("rowCount", 0)
+    if truncated:
+        notes.append(
+            f"SQL result hit the {_USAGE_MAX_ROWS} row cap; figures are "
+            "incomplete - narrow the filters or date range."
+        )
+    if by_month:
+        notes.append(
+            "Monthly sessions/executions are summed per user-day, so a session "
+            "spanning midnight counts once per day."
+        )
+
+    return {
+        "source": "RVCOLAPSTATAC",
+        "dateRange": {"from": start.isoformat(), "to": end.isoformat()},
+        "filters": filters,
+        "groupBy": group_keys,
+        "queriesOnly": queries_only,
+        "totalGroups": total_groups,
+        "returnedGroups": len(rows),
+        "rows": rows,
+        "sqlQuery": sql,
+        "truncated": truncated,
+        "notes": notes,
+    }
+
+
+@mcp.tool
+def get_provider_last_load(adso: str) -> dict:
+    """
+    Show when a DataStore Object (or other load target) last received data,
+    to tell whether it is still being loaded.
+
+    Reads the BW/4HANA request table RSPMREQUEST (MAX(SYST_DATE) per
+    DATATARGET). RSBKREQUEST is not used - it is empty on BW/4HANA.
+
+    Args:
+        adso: Target name (DATATARGET), e.g. 'B091_D03', or a trailing
+            wildcard 'B091*' to list every matching target.
+
+    Returns:
+        Dictionary with targets: list of {target, last_load, first_load,
+        requests} sorted by last_load descending, plus sqlQuery. An empty
+        list means no load requests exist for that target.
+    """
+    try:
+        condition = _name_condition("datatarget", adso, "adso")
+    except ValueError as e:
+        return {"error": str(e)}
+
+    sql = "\n".join(
+        [
+            "SELECT datatarget,",
+            "MAX( syst_date ) AS last_load,",
+            "MIN( syst_date ) AS first_load,",
+            "COUNT( * ) AS requests",
+            "FROM rspmrequest",
+            f"WHERE {condition}",
+            "GROUP BY datatarget",
+        ]
+    )
+    result = _run_freestyle_sql(sql, 10000)
+    if "error" in result:
+        return result
+
+    targets = [
+        {
+            "target": row.get("DATATARGET"),
+            "last_load": row.get("LAST_LOAD"),
+            "first_load": row.get("FIRST_LOAD"),
+            "requests": row.get("REQUESTS"),
+        }
+        for row in result["values"]
+    ]
+    targets.sort(key=lambda t: t["last_load"] or "", reverse=True)
+    return {"targets": targets, "sqlQuery": sql}
 
 
 # ---------------------------------------------------------------------------

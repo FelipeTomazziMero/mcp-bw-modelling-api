@@ -126,6 +126,8 @@ dependencies:
 | `get_infoobject_details` | Get InfoObject properties, incl. navigational vs display attributes and compounding |
 | `get_characteristic_values` | Read the actual master-data values of a characteristic (e.g. list 0CUSTOMER/0MATERIAL values), optionally restricted to an InfoProvider |
 | `get_adso_fields` | Get field list of an ADSO |
+| `get_open_ods_view` | Get an Open ODS View (FBPA): its source (e.g. remote S/4 table via Smart Data Access, local table, calc view, DataSource), keys, fields and source-field mapping. Also reachable via `get_object_details` with type `FBPA` |
+| `get_hdi_object_source` | Read the design-time source of HANA HDI objects managed by "HTA for HDI" (calculation views, synonyms) by namespace and name pattern, with a parsed summary of each calculation view (data sources, nodes, joins, filters, calculated columns, outputs). Needs the custom read-only ICF service `/sap/bc/zhdi_dump` (handler `ZCL_HDI_OBJECT_HTTP`), which exists in BW DEV only |
 | `get_composite_provider_parts` | Get the source (part) providers and join conditions of a CompositeProvider; optionally the node tree (joins, projection filters, calculated fields), per-provider field assignments (source field -> CompositeProvider field) and output-field lineage |
 | `get_infoarea_contents` | List objects in an InfoArea (flat search) |
 | `get_infoarea_tree` | List objects under an InfoArea via the InfoProvider structure (recursive, reliable) |
@@ -138,6 +140,9 @@ dependencies:
 | `get_data_flow` | Show lineage: inbound/outbound transformations and DTPs (with source/target, status, and process chains) |
 | `search_abap_objects` | Search the ABAP repository (via ADT) for programs, classes, interfaces, function modules, CDS views, tables, packages by name (read-only) |
 | `get_abap_source` | Read the ABAP source of a program, include, class (optionally one method, or its local includes), interface, function module, CDS view or table (read-only; e.g. a transformation's generated AMDP class) |
+| `run_sql_query` | Run a read-only ABAP Open SQL `SELECT` against any table/view (master data, generated ADSO tables, DDIC) via the ADT data preview |
+| `get_query_usage_stats` | Query usage statistics from `RVCOLAPSTATAC`: sessions, executions, users, active days, first/last run - filtered by InfoArea/provider/query/user and grouped by infoarea, infoprovider, query, user, day or month - see [Query Usage Statistics](#query-usage-statistics) |
+| `get_provider_last_load` | Last (and first) load date and request count of an ADSO from `RSPMREQUEST` - shows whether it is still being loaded |
 
 ## Reading Query Result Data
 
@@ -179,6 +184,48 @@ BW Modeling API, `read_query_data_drilldown` is inherently less
 future-proof: SAP could change `/sap/bw/ina/*` without notice. Use it when
 you need what it uniquely offers, but don't treat it as a drop-in
 replacement for `read_query_data`.
+
+## Query Usage Statistics
+
+`get_query_usage_stats` answers "which queries are actually used, by whom,
+and how often" from the BW/4HANA OLAP statistics view `RVCOLAPSTATAC`. It
+goes through the same ADT SQL path as `run_sql_query`, so only objects with
+OLAP statistics enabled show up.
+
+All parameters are optional:
+
+| Parameter | Meaning | Default |
+|-----------|---------|---------|
+| `infoprovider` | `INFOPROV`, e.g. `B091_V11` or `B091*` | — |
+| `infoarea` | `INFOAREA`, e.g. `B091` or `B091*` | — |
+| `query` | `OBJNAME`, e.g. `B091_V11_Q001` or `B091*` | — |
+| `user` | `USERNAME` | — |
+| `date_from` / `date_to` | `yyyy-mm-dd`, inclusive | last 6 months up to today |
+| `group_by` | any of `infoarea`, `infoprovider`, `query`, `user`, `day`, `month` | `infoprovider` + `query` |
+| `top_n` | max groups returned (`0` = all) | `50` |
+| `queries_only` | keep only `OBJNAME LIKE '%_Q%'` | `true` |
+
+Each group returns `sessions` (distinct `SESSIONUID`, one per query
+opening), `executions` (distinct `STEPUID`, one per navigation step or
+refresh), `users`, `active_days`, `first_run` and `last_run`, sorted by
+sessions descending. The response also echoes the effective `dateRange`,
+`filters`, `groupBy` and the generated SQL, so results can be quoted with
+their scope.
+
+Implementation notes (ADT data-preview limitations):
+
+- Sorting and `top_n` are done in Python - the wrapper breaks on
+  `ORDER BY`. It also breaks on `ESCAPE` and on long single-line SQL, so the
+  statement is built one clause per line, from only the parameters given.
+- Name filters accept letters, digits, `_` and a trailing `*` only (`*`
+  becomes `%`). Without `ESCAPE`, `_` stays a LIKE single-character
+  wildcard, so patterns can over-match slightly.
+- `month` grouping fetches per day and user and rolls up in Python (no SQL
+  string functions); a session spanning midnight is counted once per day.
+
+`get_provider_last_load(adso)` reports `MAX(SYST_DATE)` from `RSPMREQUEST`
+for a target (trailing `*` allowed) - the quickest check of whether an ADSO
+is still being loaded. `RSBKREQUEST` is empty on BW/4HANA and isn't used.
 
 ## Supported Object Types
 
