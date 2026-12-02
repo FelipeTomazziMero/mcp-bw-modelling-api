@@ -143,6 +143,8 @@ dependencies:
 | `run_sql_query` | Run a read-only ABAP Open SQL `SELECT` against any table/view (master data, generated ADSO tables, DDIC) via the ADT data preview |
 | `get_query_usage_stats` | Query usage statistics from `RVCOLAPSTATAC`: sessions, executions, users, active days, first/last run - filtered by InfoArea/provider/query/user and grouped by infoarea, infoprovider, query, user, day or month - see [Query Usage Statistics](#query-usage-statistics) |
 | `get_provider_last_load` | Last (and first) load date and request count of an ADSO from `RSPMREQUEST` - shows whether it is still being loaded |
+| `get_process_chain` | Read-only process chain definition from the `RSPC*` tables: steps in the order they run (resolved from the events each step waits for and raises), what each works on (DTP source -> target from `RSBKDTP`, the aDSO of an activation, the program of an ABAP step, the description of a sub-chain), predecessors and successors with the condition, error mail; `expand_subchains` adds each sub-chain of a meta chain |
+| `get_process_chain_runs` | Read-only run history of a chain (`RSPCLOGCHAIN`, status per run) and the steps of a run (`RSPCPROCESSLOG`: status, start, end, duration, what each step loads); a sub-chain step's `subLogId` drills into that sub-chain's run |
 
 ## Reading Query Result Data
 

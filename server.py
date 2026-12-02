@@ -358,6 +358,15 @@ mcp = FastMCP(
         "  - get_provider_last_load -> last load date of an ADSO (from\n"
         "                              RSPMREQUEST) - is it still loaded?\n"
         "\n"
+        "PROCESS CHAINS (read-only, from the RSPC* tables):\n"
+        "  - get_process_chain      -> steps in run order with what each\n"
+        "                              loads (DTP source -> target, aDSO,\n"
+        "                              sub-chain), predecessors/successors;\n"
+        "                              expand_subchains for meta chains\n"
+        "  - get_process_chain_runs -> run history and status, and the\n"
+        "                              steps of a run with start/duration;\n"
+        "                              subLogId drills into a sub-chain run\n"
+        "\n"
         "Use check_connection first if calls fail, to confirm connectivity/auth."
     ),
 )
@@ -1143,6 +1152,337 @@ def get_hdi_object_source(
         result["note"] = found["note"]
     if len(checked) > 1:
         result["checked"] = checked
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Process chains (read-only, from the RSPC* tables through the data preview)
+# ---------------------------------------------------------------------------
+
+# RSPC status letters (RSPCLOGCHAIN-ANALYZED_STATUS, RSPCPROCESSLOG-STATE)
+_PC_STATUS = {
+    "G": "green (successful)",
+    "R": "red (failed)",
+    "X": "cancelled",
+    "A": "active (running)",
+    "F": "finished (trigger / start step)",
+    "J": "framework error",
+    "P": "planned",
+    "S": "skipped",
+    "Y": "ready",
+    "Q": "released",
+    "": "not run / no status",
+}
+
+# Variant parameters (RSPCVARIANT-FNAM) worth surfacing per process type
+_PC_VARIANT_FIELDS = ("DTA_ADSO", "DTA", "ADSO", "INFOCUBE", "ODSOBJECT", "PROGRAM", "VARIANT",
+                      "CHAIN", "OHDEST", "IOBJNM", "COMMAND", "TABNAME")
+
+
+def _sql_or(column: str, values: list[str]) -> str:
+    # One condition per line: the data preview wraps long lines at a fixed
+    # width and splits keywords, so a long single-line OR list fails.
+    return "(\n" + "\nOR ".join(f"{column} = {_sql_literal(v)}" for v in values) + "\n)"
+
+
+def _sql_rows_batched(select_from: str, column: str, values: list[str], extra_where: str = "",
+                      batch: int = 10) -> list[dict]:
+    """Run `SELECT ... FROM ... WHERE column = v1 OR ...` in batches (the data
+    preview rejects long IN lists and very long statements)."""
+    rows: list[dict] = []
+    uniq = sorted({v for v in values if v})
+    for i in range(0, len(uniq), batch):
+        where = _sql_or(column, uniq[i:i + batch])
+        if extra_where:
+            where += f"\nAND {extra_where}"
+        part, err = _sql_rows(f"{select_from}\nWHERE {where}")
+        if not err:
+            rows.extend(part)
+    return rows
+
+
+def _pc_ts(raw) -> str:
+    """RSPC timestamp (YYYYMMDDhhmmss[.fff], UTC) -> 'YYYY-MM-DD hh:mm:ss UTC'."""
+    digits = re.sub(r"[^0-9.]", "", str(raw or ""))
+    if len(digits) < 14 or digits.startswith("0000"):
+        return ""
+    d = digits
+    return f"{d[0:4]}-{d[4:6]}-{d[6:8]} {d[8:10]}:{d[10:12]}:{d[12:14]} UTC"
+
+
+def _pc_seconds(start, end) -> float | None:
+    from datetime import datetime
+    a, b = _pc_ts(start), _pc_ts(end)
+    if not a or not b:
+        return None
+    fmt = "%Y-%m-%d %H:%M:%S UTC"
+    return (datetime.strptime(b, fmt) - datetime.strptime(a, fmt)).total_seconds()
+
+
+def _pc_step_objects(steps: list[dict]) -> None:
+    """Add what each step works on: DTP source -> target (RSBKDTP), the
+    InfoProvider / program of other variants (RSPCVARIANT), the text of a
+    sub-chain (RSPCCHAINT). Mutates the step dicts."""
+    dtps = [st["variant"] for st in steps if st["type"] == "DTP_LOAD"]
+    if dtps:
+        for r in _sql_rows_batched("SELECT dtp, src, srctp, tgt, tgttp\nFROM rsbkdtp", "dtp", dtps,
+                                   "objvers = 'A'"):
+            for st in steps:
+                if st["variant"] == r.get("DTP"):
+                    src = " ".join((r.get("SRC") or "").split())
+                    st["object"] = f"{src} ({r.get('SRCTP', '').strip()}) -> {r.get('TGT', '').strip()} ({r.get('TGTTP', '').strip()})"
+    others = [st["variant"] for st in steps if st["type"] not in ("DTP_LOAD", "CHAIN", "TRIGGER", "AND", "OR", "XOR")]
+    if others:
+        params: dict = {}
+        for r in _sql_rows_batched("SELECT type, variante, fnam, low\nFROM rspcvariant", "variante", others,
+                                   "objvers = 'A'"):
+            if r.get("FNAM", "").strip() in _PC_VARIANT_FIELDS and (r.get("LOW") or "").strip():
+                params.setdefault(r.get("VARIANTE"), []).append(
+                    f"{r['FNAM'].strip()}={' '.join(r['LOW'].split())}")
+        for st in steps:
+            if st["variant"] in params:
+                st["object"] = ", ".join(params[st["variant"]])
+    subs = [st["variant"] for st in steps if st["type"] == "CHAIN"]
+    if subs:
+        texts = {r.get("CHAIN_ID"): (r.get("TXTLG") or "").strip()
+                 for r in _sql_rows_batched("SELECT chain_id, txtlg\nFROM rspcchaint", "chain_id", subs,
+                                            "objvers = 'A' AND langu = 'E'")}
+        for st in steps:
+            if st["type"] == "CHAIN":
+                st["object"] = f"sub-chain {st['variant']}" + (f" ({texts[st['variant']]})" if texts.get(st["variant"]) else "")
+
+
+def _pc_definition(chain_id: str) -> dict:
+    chain_id = chain_id.strip().upper()
+    rows, err = _sql_rows(
+        "SELECT type, variante, eventp_start, eventp_green, eventp_red, green_eq_red, mail_at_red, wait\n"
+        "FROM rspcchain\n"
+        f"WHERE chain_id = {_sql_literal(chain_id)}\n"
+        "AND objvers = 'A'"
+    )
+    if err:
+        return {"chainId": chain_id, "error": err}
+    if not rows:
+        return {"chainId": chain_id, "error": "Process chain not found (no active version in RSPCCHAIN)"}
+
+    head, _ = _sql_rows(
+        "SELECT txtlg\nFROM rspcchaint\n"
+        f"WHERE chain_id = {_sql_literal(chain_id)}\nAND objvers = 'A' AND langu = 'E'", row_number=1)
+    attr, _ = _sql_rows(
+        "SELECT applnm, batchuser, tstpnm, timestmp, objstat, activfl\nFROM rspcchainattr\n"
+        f"WHERE chain_id = {_sql_literal(chain_id)}\nAND objvers = 'A'", row_number=1)
+
+    # One step per (type, variant); a collector (AND/OR/XOR) has one row per incoming link
+    steps: dict = {}
+    for r in rows:
+        key = (r.get("TYPE", "").strip(), r.get("VARIANTE", "").strip())
+        st = steps.setdefault(key, {"type": key[0], "variant": key[1], "_waits": set(), "_green": set(),
+                                     "_red": set(), "_always": False, "mailOnError": False, "waitSeconds": 0})
+        if (r.get("EVENTP_START") or "").strip():
+            st["_waits"].add(r["EVENTP_START"].strip())
+        if (r.get("EVENTP_GREEN") or "").strip():
+            st["_green"].add(r["EVENTP_GREEN"].strip())
+        if (r.get("EVENTP_RED") or "").strip():
+            st["_red"].add(r["EVENTP_RED"].strip())
+        st["_always"] = st["_always"] or (r.get("GREEN_EQ_RED") or "").strip() == "X"
+        st["mailOnError"] = st["mailOnError"] or bool((r.get("MAIL_AT_RED") or "").strip())
+        try:
+            st["waitSeconds"] = max(st["waitSeconds"], int(str(r.get("WAIT") or "0").strip() or 0))
+        except ValueError:
+            pass
+
+    step_list = list(steps.values())
+    waiting: dict = {}
+    for st in step_list:
+        for ev in st["_waits"]:
+            waiting.setdefault(ev, []).append(st)
+
+    # Successors per step and a level (longest path from the start step)
+    for st in step_list:
+        succ = []
+        for ev, cond in [(e, "always" if st["_always"] else "success") for e in st["_green"]] + \
+                        [(e, "error") for e in st["_red"]]:
+            for nxt in waiting.get(ev, []):
+                succ.append((nxt, cond))
+        st["_succ"] = succ
+    level = {id(st): 0 for st in step_list}
+    for _ in range(len(step_list)):
+        changed = False
+        for st in step_list:
+            for nxt, _cond in st["_succ"]:
+                if level[id(nxt)] < level[id(st)] + 1 and level[id(st)] + 1 <= len(step_list):
+                    level[id(nxt)] = level[id(st)] + 1
+                    changed = True
+        if not changed:
+            break
+    ordered = sorted(step_list, key=lambda st: (level[id(st)], st["type"] != "TRIGGER", st["type"], st["variant"]))
+    for i, st in enumerate(ordered, start=1):
+        st["step"] = i
+    for st in ordered:
+        st["level"] = level[id(st)]
+        st["next"] = [f"{n['step']} ({c})" for n, c in st["_succ"]]
+        st["after"] = [str(p["step"]) for p in ordered if any(n is st for n, _c in p["_succ"])]
+    for st in ordered:
+        if st["type"] in ("AND", "OR", "XOR"):
+            st["collector"] = {"AND": "waits for all predecessors", "OR": "runs after each predecessor",
+                               "XOR": "runs after the first predecessor"}[st["type"]]
+        for k in ("_waits", "_green", "_red", "_always", "_succ"):
+            st.pop(k, None)
+        if not st["waitSeconds"]:
+            st.pop("waitSeconds")
+    _pc_step_objects(ordered)
+
+    result = {
+        "chainId": chain_id,
+        "description": (head[0].get("TXTLG") or "").strip() if head else "",
+        "stepCount": len(ordered),
+        "steps": [{k: st[k] for k in ("step", "level", "type", "variant", "object", "after", "next",
+                                         "collector", "mailOnError", "waitSeconds") if k in st}
+                  for st in ordered],
+    }
+    if attr:
+        a = attr[0]
+        result.update({
+            "displayComponent": (a.get("APPLNM") or "").strip(),
+            "backgroundUser": (a.get("BATCHUSER") or "").strip(),
+            "lastChangedBy": (a.get("TSTPNM") or "").strip(),
+            "lastChangedAt": _pc_ts(a.get("TIMESTMP")),
+        })
+    return result
+
+
+@mcp.tool
+def get_process_chain(chain_id: str, expand_subchains: bool = False) -> dict:
+    """
+    Read a process chain definition (RSPC) - read-only, from the RSPCCHAIN /
+    RSPCCHAINT / RSPCCHAINATTR / RSPCVARIANT / RSBKDTP tables.
+
+    Returns the steps in the order the chain runs them (the dependencies are
+    resolved from the events each step waits for and raises): step number,
+    level (distance from the start), process type (TRIGGER, DTP_LOAD,
+    ADSOACT activation, ADSOREM request clean-up, DROPCUBE delete content,
+    ABAP program, CHAIN sub-chain, AND/OR/XOR collectors, ...), variant, what
+    it works on (a DTP's source -> target, the aDSO of an activation, the
+    program of an ABAP step, the description of a sub-chain), predecessors,
+    successors with the condition (success / error / always), and whether an
+    error mail is sent. Plus description, display component, background user
+    and last change.
+
+    Args:
+        chain_id: Process chain name (e.g. "B080_MC01").
+        expand_subchains: If True, also return the definition of every
+            sub-chain (CHAIN steps), one level deep, under "subchains".
+
+    For run history and the status / duration of each step use
+    get_process_chain_runs.
+    """
+    result = _pc_definition(chain_id)
+    if expand_subchains and "steps" in result:
+        result["subchains"] = [
+            _pc_definition(st["variant"]) for st in result["steps"] if st["type"] == "CHAIN"
+        ]
+    return result
+
+
+@mcp.tool
+def get_process_chain_runs(
+    chain_id: str = "",
+    log_id: str = "",
+    days: int = 14,
+    include_steps: bool = True,
+) -> dict:
+    """
+    Process chain run history and step log (read-only, tables RSPCLOGCHAIN
+    and RSPCPROCESSLOG). Times are UTC as BW stores them.
+
+    - chain_id: the runs of the chain in the last `days` days, newest first,
+      with status; with include_steps, the steps of the newest run.
+    - log_id: the steps of that one run.
+    Each step has type, variant, what it works on (DTP source -> target, aDSO,
+    sub-chain), status, start, end and duration. A sub-chain step carries
+    subLogId - pass it as log_id to see that sub-chain's own steps.
+
+    Status letters: G green, R red, X cancelled, A active, F finished
+    (start step), J framework error, P planned, S skipped, Y ready.
+
+    Args:
+        chain_id: Process chain name (e.g. "B080_MC01").
+        log_id: A run's log id (25 characters) instead of a chain.
+        days: How many days of history (default 14, max 400).
+        include_steps: Include the step log of the newest run (default True).
+    """
+    from datetime import date, timedelta
+
+    chain_id, log_id = chain_id.strip().upper(), log_id.strip().upper()
+    if not chain_id and not log_id:
+        return {"error": "Pass chain_id or log_id"}
+    result: dict = {}
+
+    if chain_id:
+        since = (date.today() - timedelta(days=max(1, min(days, 400)))).strftime("%Y%m%d")
+        runs, err = _sql_rows(
+            "SELECT log_id, datum, zeit, analyzed_status\nFROM rspclogchain\n"
+            f"WHERE chain_id = {_sql_literal(chain_id)}\nAND datum >= {_sql_literal(since)}",
+            row_number=2000,
+        )
+        if err:
+            return {"chainId": chain_id, "error": err}
+        runs = sorted(runs, key=lambda r: (r.get("DATUM", ""), r.get("ZEIT", "")), reverse=True)
+
+        def _d(v: str) -> str:
+            v = re.sub(r"[^0-9]", "", v or "")
+            return f"{v[0:4]}-{v[4:6]}-{v[6:8]}" if len(v) >= 8 else v
+
+        def _t(v: str) -> str:
+            v = re.sub(r"[^0-9]", "", v or "")
+            return f"{v[0:2]}:{v[2:4]}:{v[4:6]}" if len(v) >= 6 else v
+
+        result = {
+            "chainId": chain_id,
+            "since": _d(since),
+            "runCount": len(runs),
+            "statusCounts": {},
+            "runs": [],
+        }
+        for r in runs:
+            stt = (r.get("ANALYZED_STATUS") or "").strip()
+            result["statusCounts"][stt or "-"] = result["statusCounts"].get(stt or "-", 0) + 1
+            result["runs"].append({"logId": r.get("LOG_ID", "").strip(),
+                                   "started": f"{_d(r.get('DATUM', ''))} {_t(r.get('ZEIT', ''))} UTC",
+                                   "status": stt, "statusText": _PC_STATUS.get(stt, stt)})
+        if include_steps and runs and not log_id:
+            log_id = result["runs"][0]["logId"]
+
+    if log_id:
+        steps, err = _sql_rows(
+            "SELECT type, variante, instance, state, actual_state, starttimestamp, endtimestamp\n"
+            "FROM rspcprocesslog\n"
+            f"WHERE log_id = {_sql_literal(log_id)}",
+            row_number=2000,
+        )
+        if err:
+            result["stepsError"] = err
+        else:
+            out = []
+            for r in steps:
+                stt = (r.get("STATE") or "").strip()
+                actual = (r.get("ACTUAL_STATE") or "").strip()
+                st = {"type": (r.get("TYPE") or "").strip(), "variant": (r.get("VARIANTE") or "").strip(),
+                      "status": stt, "statusText": _PC_STATUS.get(stt, stt),
+                      "start": _pc_ts(r.get("STARTTIMESTAMP")), "end": _pc_ts(r.get("ENDTIMESTAMP")),
+                      "durationSeconds": _pc_seconds(r.get("STARTTIMESTAMP"), r.get("ENDTIMESTAMP"))}
+                if actual and actual != stt:
+                    st["actualStatus"] = actual
+                    st["note"] = "recorded status differs from the actual one (e.g. after a manual repair)"
+                if st["type"] == "CHAIN" and (r.get("INSTANCE") or "").strip():
+                    st["subLogId"] = r["INSTANCE"].strip()
+                out.append(st)
+            out.sort(key=lambda st: (st["start"] or "9999", st["type"] != "TRIGGER"))
+            _pc_step_objects(out)
+            result["logId"] = log_id
+            result["steps"] = out
+            result["notGreen"] = [f"{st['type']} {st['variant']}" for st in out
+                                  if st["status"] not in ("G", "F")]
     return result
 
 
